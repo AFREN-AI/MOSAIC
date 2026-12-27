@@ -2,16 +2,18 @@
 
 **Model Orchestrated Sandboxed API Interaction Core** is a .NET library for running short, structured workflows over host-registered tools. A model can compose tool calls, branch on an earlier boolean result, and map a bounded list through a registered tool while the host retains control of which capabilities are granted.
 
-MOSAIC is an early reference implementation. Its v0.1 plan contract is shared by the .NET core and language wrappers. It is not a general-purpose code sandbox, an MCP server, or a replacement for operating-system isolation. It never evaluates generated C#, JavaScript, Python, shell, or other source code. A plan is data, and the only executable operations are handlers explicitly registered by the host.
+MOSAIC is an early implementation. Its plan contract is shared by the .NET core and language wrappers. The workflow engine never evaluates generated C#, JavaScript, Python, shell, or other source code, and it does not replace operating-system isolation. Two optional parts go further and are described below: an MCP adapter, and a separate executor that runs generated JavaScript in a container. A plan is data, and the only executable operations are handlers explicitly registered by the host.
 
 ## What it does
 
 - Accepts a bounded JSON plan with an ordered list of tool calls and one selected output.
-- Allows a later step to consume the complete JSON result of an earlier step using `{"$ref":"step-id"}`.
+- Allows a later step to consume the JSON result of an earlier step using `{"$ref":"step-id"}`, or one value inside it with a `path`.
 - Supports a boolean `when` branch and bounded `forEach` over earlier array results; each executed tool call still passes the same capability check.
 - Checks each tool's required capability against the host-supplied grants immediately before invocation.
-- Rejects unknown tools, unknown plan fields, repeated step IDs, missing grants, and forward references.
-- Applies host configured limits to plan size, call count, JSON nesting, and selected result size.
+- Rejects unknown tools, unknown plan fields, repeated step IDs, missing grants, and forward references before the first tool runs.
+- Checks arguments against a tool's input schema before the tool is called.
+- Applies host configured limits to plan size, call count, JSON nesting, each step's arguments and result, all results together, and the selected result.
+- Can refuse any plan that names a tool not marked as read-only.
 - Observes cancellation between calls and forwards the cancellation token to handlers.
 
 ## Quick start
@@ -48,7 +50,9 @@ Plan shape:
 }
 ```
 
-The reference object replaces its argument value with the full result of the named earlier step. A loop refers to each item in its arguments with `{"$item":true}`. `when` accepts a boolean literal or reference to an earlier boolean result. Loops are capped by `MaximumLoopIterations` and all executed calls share `MaximumSteps`; there are no expressions, property paths, nested loops or dynamic tool creation.
+The reference object replaces its argument value with the full result of the named earlier step. A loop refers to each item in its arguments with `{"$item":true}`. `when` accepts a boolean literal or reference to an earlier boolean result. Loops are capped by `MaximumLoopIterations` and all executed calls share `MaximumSteps`; there are no expressions, nested loops or dynamic tool creation.
+
+Add `path`, a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901), to take one value out of a result or loop item: `{"$ref":"users","path":"/0/id"}` or `{"$item":true,"path":"/id"}`. A path to nothing rejects the plan.
 
 ```json
 {
@@ -60,7 +64,7 @@ The reference object replaces its argument value with the full result of the nam
       "forEach": {
         "items": { "$ref": "users" },
         "tool": "policy.check",
-        "arguments": { "user": { "$item": true } }
+        "arguments": { "userId": { "$item": true, "path": "/id" } }
       }
     }
   ],
@@ -76,12 +80,22 @@ This worker mode is process separation, **not a complete security sandbox**: on 
 
 ## MCP integration
 
-The `AfrenAI.Mosaic.Mcp` package adapts the engine to the official MCP C# SDK. It exposes one `mosaic_execute` tool that accepts a plan and invokes the same host-owned capability policy. Your application chooses and configures its MCP transport; the package does not start an implicit listener.
+The `AfrenAI.Mosaic.Mcp` package adapts the engine to the official MCP C# SDK. `mosaic_read` runs a plan of read-only tools and is announced to assistants as read-only. `mosaic_execute` runs any granted tool. Mark a tool with `IsReadOnly = true` when it changes nothing; every other tool is refused by `mosaic_read`. Your application chooses and configures its MCP transport; the package does not start an implicit listener.
 
 ```csharp
 builder.Services
     .AddMosaicMcpServer(protocolServer)
     .WithStdioServerTransport();
+```
+
+A server with many callers passes a factory instead. It runs once per request, so each caller gets only their own tools and capabilities:
+
+```csharp
+builder.Services.AddMosaicMcpServer(request =>
+{
+    var caller = request.GetRequiredService<CurrentCaller>();
+    return new MosaicProtocolServer(new WorkflowExecutor(ToolsFor(caller)), CapabilitiesOf(caller));
+});
 ```
 
 ## Installation
@@ -100,6 +114,8 @@ Pushing a `v*` tag (for example `v1.0.0`) runs the full CI workflow, packs `Afre
 ## Progressive tool discovery
 
 Add descriptions and JSON Schema input definitions to each `ToolDefinition`. Hosts can call `ToolRegistry.Search(query)` and `ToolRegistry.Describe(name)`, or use the MCP tools `mosaic_search` and `mosaic_describe`. Discovery returns public metadata only; it never includes host capability names or grants. The host still checks capabilities immediately before invocation.
+
+Arguments are checked against the schema's `type`, `required`, `properties`, `additionalProperties: false`, `items` and `enum`. Other JSON Schema keywords describe the input to the model and are not enforced, so handlers must still validate what matters to them.
 
 ## Durable approvals and replay
 
@@ -135,7 +151,7 @@ The plan contract is stable enough for client libraries that construct and seria
 - Haskell: [`wrappers/haskell`](wrappers/haskell).
 - Rust: [`wrappers/rust`](wrappers/rust).
 
-These wrappers build plan JSON; they do not invoke the .NET engine or execute tools. An application passes the serialized plan to its trusted .NET host, which owns tool registration, authorization, and execution. The shared plan schema is in [`conformance/plan.schema.json`](conformance/plan.schema.json). Plan contract compatibility is intended to follow semantic versioning from v1.0; until then, wrappers are versioned `0.1.x` alongside this early API.
+These wrappers build plan JSON; they do not invoke the .NET engine or execute tools. An application passes the serialized plan to its trusted .NET host, which owns tool registration, authorization, and execution. The shared plan schema is in [`conformance/plan.schema.json`](conformance/plan.schema.json). The .NET packages follow semantic versioning. The wrappers are earlier and versioned `0.1.x`.
 
 ## Versioned host protocol
 
@@ -163,9 +179,6 @@ dotnet test MOSAIC.slnx --configuration Release --no-restore
 dotnet run --project samples/Mosaic.Demo
 ```
 
-## Packages
-
-The core and MCP adapter are published to GitHub Packages as `AfrenAI.Mosaic` and `AfrenAI.Mosaic.Mcp`. Package feeds and install instructions are in the GitHub Packages section below.
 
 MOSAIC is a workflow orchestrator, not a drop-in implementation of arbitrary-code Code Mode. It uses a constrained, registered-tool plan to make composition and host-side authorization explicit.
 

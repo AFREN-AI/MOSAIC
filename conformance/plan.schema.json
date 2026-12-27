@@ -43,13 +43,14 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["$ref"],
-      "properties": { "$ref": { "type": "string", "minLength": 1 } }
+      "properties": { "$ref": { "type": "string", "minLength": 1 }, "path": { "$ref": "#/$defs/path" } }
     },
     "itemPlaceholder": {
       "type": "object",
       "additionalProperties": false,
       "required": ["$item"],
-      "properties": { "$item": { "const": true } }
-    }
+      "properties": { "$item": { "const": true }, "path": { "$ref": "#/$defs/path" } }
+    },
+    "path": { "type": "string", "pattern": "^(/.*)?$", "description": "JSON Pointer (RFC 6901) to one value inside the result or item." }
   }
 }

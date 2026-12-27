@@ -30,8 +30,14 @@ public sealed class MosaicProtocolServer
     public ToolDescriptor? DescribeTool(string name) => _executor.Registry.Describe(name);
 
     /// <summary>Validates and handles a single JSON request.</summary>
+    public ValueTask<MosaicProtocolResponse> HandleAsync(
+        ReadOnlyMemory<byte> requestJson,
+        CancellationToken cancellationToken = default) => HandleAsync(requestJson, readOnly: false, cancellationToken);
+
+    /// <summary>Validates and handles a single JSON request, refusing plans that could change something when <paramref name="readOnly"/> is set.</summary>
     public async ValueTask<MosaicProtocolResponse> HandleAsync(
         ReadOnlyMemory<byte> requestJson,
+        bool readOnly,
         CancellationToken cancellationToken = default)
     {
         string? requestId = null;
@@ -57,6 +63,7 @@ public sealed class MosaicProtocolServer
             var result = await _executor.ExecuteAsync(
                 Encoding.UTF8.GetBytes(request.Plan.GetRawText()),
                 _hostGrantedCapabilities,
+                readOnly,
                 cancellationToken).ConfigureAwait(false);
             return new MosaicProtocolResponse(CurrentVersion, request.RequestId, true, result.Output, result.CompletedCalls, null, null);
         }

@@ -14,9 +14,20 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
     /// <param name="planJson">JSON object with steps and an output step identifier.</param>
     /// <param name="grantedCapabilities">Permissions supplied by the trusted host.</param>
     /// <param name="cancellationToken">Cancellation signal.</param>
+    public ValueTask<WorkflowResult> ExecuteAsync(
+        ReadOnlyMemory<byte> planJson,
+        IReadOnlySet<Capability> grantedCapabilities,
+        CancellationToken cancellationToken = default) => ExecuteAsync(planJson, grantedCapabilities, readOnly: false, cancellationToken);
+
+    /// <summary>Validates, authorizes and executes one workflow plan. Every tool, permission and reference is checked before the first tool runs.</summary>
+    /// <param name="planJson">JSON object with steps and an output step identifier.</param>
+    /// <param name="grantedCapabilities">Permissions supplied by the trusted host.</param>
+    /// <param name="readOnly">Refuse a plan that names a tool which is not registered as read-only.</param>
+    /// <param name="cancellationToken">Cancellation signal.</param>
     public async ValueTask<WorkflowResult> ExecuteAsync(
         ReadOnlyMemory<byte> planJson,
         IReadOnlySet<Capability> grantedCapabilities,
+        bool readOnly,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(registry);
@@ -30,7 +41,14 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
         using var document = JsonDocument.Parse(planJson, StrictJsonOptions);
         RejectDuplicateProperties(document.RootElement);
         var plan = ParsePlan(document.RootElement);
+        CheckBeforeRunning(plan, grantedCapabilities, readOnly);
         var results = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var retained = 0L;
+        void Retain(JsonElement result)
+        {
+            retained += SizeOf(result);
+            if (retained > _limits.MaximumTotalResultBytes) throw new WorkflowRejectedException("Workflow results exceed the configured total byte limit.");
+        }
         var completedCalls = 0;
         foreach (var step in plan.Steps)
         {
@@ -64,7 +82,9 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
                     {
                         throw new WorkflowRejectedException("Workflow exceeds the configured tool-call limit.");
                     }
-                    outputs.Add(await InvokeToolAsync(loop.Tool, loop.Arguments, item, results, grantedCapabilities, cancellationToken).ConfigureAwait(false));
+                    var itemOutput = await InvokeToolAsync(loop.Tool, loop.Arguments, item, results, grantedCapabilities, cancellationToken).ConfigureAwait(false);
+                    Retain(itemOutput);
+                    outputs.Add(itemOutput);
                     completedCalls++;
                 }
                 results.Add(step.Id, JsonSerializer.SerializeToElement(outputs));
@@ -77,7 +97,8 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
             }
             var toolOutput = await InvokeToolAsync(step.Tool!, step.Arguments!.Value, null, results, grantedCapabilities, cancellationToken).ConfigureAwait(false);
             completedCalls++;
-            results.Add(step.Id, toolOutput.Clone());
+            Retain(toolOutput);
+            results.Add(step.Id, toolOutput);
         }
 
         var output = results[plan.OutputStep];
@@ -88,13 +109,46 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
         return new WorkflowResult(output.Clone(), completedCalls);
     }
 
-    private async ValueTask<JsonElement> InvokeToolAsync(
-        string toolName,
-        JsonElement argumentsTemplate,
-        JsonElement? item,
-        IReadOnlyDictionary<string, JsonElement> results,
-        IReadOnlySet<Capability> grantedCapabilities,
-        CancellationToken cancellationToken)
+    /// <summary>Finds what is wrong with a plan while nothing has happened yet, so a refused plan never leaves half its work behind.</summary>
+    private void CheckBeforeRunning(Plan plan, IReadOnlySet<Capability> grantedCapabilities, bool readOnly)
+    {
+        var earlier = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var step in plan.Steps)
+        {
+            var tool = Authorize(step.ForEach?.Tool ?? step.Tool!, grantedCapabilities);
+            if (readOnly && !tool.IsReadOnly) throw new WorkflowRejectedException($"Tool is not read-only: {tool.Name}");
+            if (step.When is { } condition) CheckReferences(condition, earlier, insideLoop: false);
+            if (step.ForEach is { } loop)
+            {
+                CheckReferences(loop.Items, earlier, insideLoop: false);
+                CheckReferences(loop.Arguments, earlier, insideLoop: true);
+            }
+            else
+            {
+                CheckReferences(step.Arguments!.Value, earlier, insideLoop: false);
+            }
+            earlier.Add(step.Id);
+        }
+    }
+
+    private static void CheckReferences(JsonElement value, IReadOnlySet<string> earlier, bool insideLoop)
+    {
+        if (PlanReference.TryRead(value, out var reference))
+        {
+            if (reference.StepId is null && !insideLoop) throw new WorkflowRejectedException("$item is only valid as true inside a forEach argument template.");
+            if (reference.StepId is { } id && !earlier.Contains(id)) throw new WorkflowRejectedException("References must point to results from earlier steps.");
+        }
+        else if (value.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in value.EnumerateObject()) CheckReferences(property.Value, earlier, insideLoop);
+        }
+        else if (value.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var child in value.EnumerateArray()) CheckReferences(child, earlier, insideLoop);
+        }
+    }
+
+    private ToolDefinition Authorize(string toolName, IReadOnlySet<Capability> grantedCapabilities)
     {
         if (!registry.TryGet(toolName, out var tool) || tool is null)
         {
@@ -104,8 +158,27 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
         {
             throw new WorkflowRejectedException($"Required capability was not granted for tool: {toolName}");
         }
+        return tool;
+    }
+
+    private static long SizeOf(JsonElement value) => System.Text.Encoding.UTF8.GetByteCount(value.GetRawText());
+
+    private async ValueTask<JsonElement> InvokeToolAsync(
+        string toolName,
+        JsonElement argumentsTemplate,
+        JsonElement? item,
+        IReadOnlyDictionary<string, JsonElement> results,
+        IReadOnlySet<Capability> grantedCapabilities,
+        CancellationToken cancellationToken)
+    {
+        var tool = Authorize(toolName, grantedCapabilities);
         var arguments = ResolveReferences(argumentsTemplate, results, item);
-        return (await tool.InvokeAsync(arguments, cancellationToken).ConfigureAwait(false)).Clone();
+        var result = await tool.InvokeAsync(arguments, cancellationToken).ConfigureAwait(false);
+        if (SizeOf(result) > _limits.MaximumStepResultBytes)
+        {
+            throw new WorkflowRejectedException($"The result of tool '{toolName}' exceeds the configured byte limit.");
+        }
+        return result.Clone();
     }
 
     private Plan ParsePlan(JsonElement root)
@@ -155,7 +228,7 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
                 var loopItems = Required(loopElement, "items");
                 var loopTool = Required(loopElement, "tool").GetString();
                 var loopArguments = Required(loopElement, "arguments");
-                if (loopItems.ValueKind != JsonValueKind.Object || !HasOnlyProperties(loopItems, "$ref") || loopTool is null || string.IsNullOrWhiteSpace(loopTool) || loopArguments.ValueKind != JsonValueKind.Object)
+                if (!IsStepReference(loopItems) || loopTool is null || string.IsNullOrWhiteSpace(loopTool) || loopArguments.ValueKind != JsonValueKind.Object)
                 {
                     throw new WorkflowRejectedException("forEach items must reference an earlier result; tool and arguments must be valid.");
                 }
@@ -168,10 +241,9 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
             {
                 throw new WorkflowRejectedException("Tool names must be non-empty; arguments must be an object; when must be boolean or a result reference.");
             }
-            if (when.HasValue && when.Value.ValueKind == JsonValueKind.Object &&
-                (when.Value.EnumerateObject().Count() != 1 || !when.Value.TryGetProperty("$ref", out var reference) || reference.ValueKind != JsonValueKind.String))
+            if (when is { ValueKind: JsonValueKind.Object } condition && !IsStepReference(condition))
             {
-                throw new WorkflowRejectedException("A when object must contain only a string $ref.");
+                throw new WorkflowRejectedException("A when object must contain only a string $ref and an optional path.");
             }
             steps.Add(new Step(id, tool, arguments.Clone(), null, when));
         }
@@ -182,7 +254,9 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
         return new Plan(steps, output);
     }
 
-    private static JsonElement ResolveReferences(JsonElement value, IReadOnlyDictionary<string, JsonElement> results, JsonElement? item)
+    private static bool IsStepReference(JsonElement value) => PlanReference.TryRead(value, out var reference) && reference.StepId is not null;
+
+    private JsonElement ResolveReferences(JsonElement value, IReadOnlyDictionary<string, JsonElement> results, JsonElement? item)
     {
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))
@@ -193,32 +267,32 @@ public sealed class WorkflowExecutor(ToolRegistry registry, WorkflowLimits? limi
         return resolved.RootElement.Clone();
     }
 
-    private static void WriteResolved(Utf8JsonWriter writer, JsonElement value, IReadOnlyDictionary<string, JsonElement> results, JsonElement? loopItem)
+    private void WriteResolved(Utf8JsonWriter writer, JsonElement value, IReadOnlyDictionary<string, JsonElement> results, JsonElement? loopItem)
     {
+        if (PlanReference.TryRead(value, out var reference))
+        {
+            JsonElement source;
+            if (reference.StepId is null)
+            {
+                source = loopItem ?? throw new WorkflowRejectedException("$item is only valid as true inside a forEach argument template.");
+            }
+            else if (!results.TryGetValue(reference.StepId, out source))
+            {
+                throw new WorkflowRejectedException("References must point to results from earlier steps.");
+            }
+            var selected = reference.Select(source);
+            // Checked before writing: many references to one large result must never be built up in memory.
+            if (writer.BytesCommitted + writer.BytesPending + SizeOf(selected) > _limits.MaximumStepArgumentBytes)
+            {
+                throw new WorkflowRejectedException("A step's arguments exceed the configured byte limit.");
+            }
+            selected.WriteTo(writer);
+            return;
+        }
         if (value.ValueKind == JsonValueKind.Object)
         {
-            var properties = value.EnumerateObject().ToArray();
-            if (properties.Length == 1 && properties[0].NameEquals("$ref"))
-            {
-                var identifier = properties[0].Value.GetString();
-                if (identifier is null || !results.TryGetValue(identifier, out var result))
-                {
-                    throw new WorkflowRejectedException("References must point to results from earlier steps.");
-                }
-                result.WriteTo(writer);
-                return;
-            }
-            if (properties.Length == 1 && properties[0].NameEquals("$item"))
-            {
-                if (loopItem is null || properties[0].Value.ValueKind != JsonValueKind.True)
-                {
-                    throw new WorkflowRejectedException("$item is only valid as true inside a forEach argument template.");
-                }
-                loopItem.Value.WriteTo(writer);
-                return;
-            }
             writer.WriteStartObject();
-            foreach (var property in properties)
+            foreach (var property in value.EnumerateObject())
             {
                 writer.WritePropertyName(property.Name);
                 WriteResolved(writer, property.Value, results, loopItem);
