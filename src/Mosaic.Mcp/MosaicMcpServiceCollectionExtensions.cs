@@ -17,4 +17,18 @@ public static class MosaicMcpServiceCollectionExtensions
         services.AddSingleton(protocolServer);
         return services.AddMcpServer().WithTools<MosaicMcpTools>();
     }
+
+    /// <summary>
+    /// Adds the MCP SDK server services and the MOSAIC tools for a server with many callers. The factory runs once per request,
+    /// so it can register only the tools, and grant only the capabilities, of the caller behind that request.
+    /// </summary>
+    public static IMcpServerBuilder AddMosaicMcpServer(
+        this IServiceCollection services,
+        Func<IServiceProvider, MosaicProtocolServer> protocolServerFactory)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(protocolServerFactory);
+        services.AddScoped(protocolServerFactory);
+        return services.AddMcpServer().WithTools<MosaicMcpTools>();
+    }
 }

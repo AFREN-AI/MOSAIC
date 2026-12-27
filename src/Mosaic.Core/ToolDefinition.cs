@@ -15,6 +15,9 @@ public sealed class ToolDefinition
     public JsonElement? InputSchema => _inputSchema?.Clone();
     public bool SupportsIdempotency => _idempotentHandler is not null;
 
+    /// <summary>True when the tool changes nothing. Only such tools may appear in a read-only plan. The host decides this, never the model.</summary>
+    public bool IsReadOnly { get; init; }
+
     public ToolDefinition(
         string name,
         Capability requiredCapability,
@@ -48,11 +51,16 @@ public sealed class ToolDefinition
         _idempotentHandler = idempotentHandler;
     }
 
-    internal ValueTask<JsonElement> InvokeAsync(JsonElement arguments, CancellationToken cancellationToken) =>
-        _handler(arguments, cancellationToken);
+    internal ValueTask<JsonElement> InvokeAsync(JsonElement arguments, CancellationToken cancellationToken)
+    {
+        ToolArguments.Validate(Name, _inputSchema, arguments);
+        return _handler(arguments, cancellationToken);
+    }
 
-    internal ValueTask<JsonElement> InvokeIdempotentlyAsync(JsonElement arguments, string idempotencyKey, CancellationToken cancellationToken) =>
-        _idempotentHandler is null
-            ? throw new WorkflowRejectedException($"Tool '{Name}' does not support durable idempotency.")
-            : _idempotentHandler(arguments, idempotencyKey, cancellationToken);
+    internal ValueTask<JsonElement> InvokeIdempotentlyAsync(JsonElement arguments, string idempotencyKey, CancellationToken cancellationToken)
+    {
+        if (_idempotentHandler is null) throw new WorkflowRejectedException($"Tool '{Name}' does not support durable idempotency.");
+        ToolArguments.Validate(Name, _inputSchema, arguments);
+        return _idempotentHandler(arguments, idempotencyKey, cancellationToken);
+    }
 }
